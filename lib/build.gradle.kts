@@ -23,6 +23,9 @@ dependencies {
     // kotlin
     implementation(kotlin("stdlib-jdk8"))
 
+    // Restate
+    implementation("dev.restate:sdk-kotlin-http:2.11.0")
+
     // Clojure
     implementation("org.clojure:clojure:1.12.4")
     testRuntimeOnly("dev.clojurephant:jovial:0.4.1")
@@ -33,6 +36,15 @@ tasks.test {
     useJUnitPlatform {
         excludeTags("integration")
     }
+}
+
+// Run the Restate Greeter example as an HTTP endpoint on port 9080.
+tasks.register<JavaExec>("runGreeter") {
+    group = "application"
+    description = "Runs the Restate Greeter example"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("org.example.greeter.GreeterAppKt")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
 
 tasks.clojureRepl {
