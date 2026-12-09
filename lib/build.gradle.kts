@@ -6,6 +6,16 @@ plugins {
     `java-library`
     id("dev.clojurephant.clojure") version "0.9.1"
     kotlin("jvm") version "2.3.20"
+    kotlin("plugin.serialization") version "2.3.20"
+    kotlin("plugin.allopen") version "2.3.20"
+}
+
+allOpen {
+    annotations(
+        "dev.restate.sdk.annotation.Service",
+        "dev.restate.sdk.annotation.VirtualObject",
+        "dev.restate.sdk.annotation.Workflow",
+    )
 }
 
 repositories {
@@ -44,6 +54,24 @@ tasks.register<JavaExec>("runGreeter") {
     description = "Runs the Restate Greeter example"
     classpath = sourceSets["main"].runtimeClasspath
     mainClass.set("org.example.greeter.GreeterAppKt")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
+// Run all Restate services, virtual objects, and workflows on port 9080.
+tasks.register<JavaExec>("runServices") {
+    group = "application"
+    description = "Runs Greeter, Register, Set, Ingestion service, and IngestWorkflow on port 9080"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("org.example.workload.ServicesAppKt")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
+// Run the Jepsen-inspired workload generator against the 3-node Restate cluster.
+tasks.register<JavaExec>("runWorkload") {
+    group = "application"
+    description = "Registers services and generates mixed succeeding/failing/suspended workload"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("org.example.workload.WorkloadDriverKt")
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
 

@@ -1,0 +1,75 @@
+x-restate-node: &restate-node
+  image: docker.restate.dev/restatedev/restate:1.8.2-rc.1
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  environment: &restate-env
+    RESTATE_CONFIG: /etc/restate/restate.toml
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://localhost:9070/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+services:
+  restate-1:
+    <<: *restate-node
+    hostname: restate-1
+    environment:
+      <<: *restate-env
+      RESTATE_NODE_NAME: restate-1
+      RESTATE_FORCE_NODE_ID: "1"
+      RESTATE_ADVERTISED_ADDRESS: http://restate-1:5122
+      RESTATE_AUTO_PROVISION: "true"
+    ports:
+      - "8080:8080"
+      - "9070:9070"
+      - "9071:9071"
+      - "5122:5122"
+    volumes:
+      - ./restate.toml:/etc/restate/restate.toml:ro
+      - restate-1-data:/restate-data
+
+  restate-2:
+    <<: *restate-node
+    hostname: restate-2
+    depends_on:
+      - restate-1
+    environment:
+      <<: *restate-env
+      RESTATE_NODE_NAME: restate-2
+      RESTATE_FORCE_NODE_ID: "2"
+      RESTATE_ADVERTISED_ADDRESS: http://restate-2:5122
+      RESTATE_AUTO_PROVISION: "false"
+    ports:
+      - "8081:8080"
+      - "9072:9070"
+      - "9073:9071"
+      - "5123:5122"
+    volumes:
+      - ./restate.toml:/etc/restate/restate.toml:ro
+      - restate-2-data:/restate-data
+
+  restate-3:
+    <<: *restate-node
+    hostname: restate-3
+    depends_on:
+      - restate-1
+    environment:
+      <<: *restate-env
+      RESTATE_NODE_NAME: restate-3
+      RESTATE_FORCE_NODE_ID: "3"
+      RESTATE_ADVERTISED_ADDRESS: http://restate-3:5122
+      RESTATE_AUTO_PROVISION: "false"
+    ports:
+      - "8082:8080"
+      - "9074:9070"
+      - "9075:9071"
+      - "5124:5122"
+    volumes:
+      - ./restate.toml:/etc/restate/restate.toml:ro
+      - restate-3-data:/restate-data
+
+volumes:
+  restate-1-data:
+  restate-2-data:
+  restate-3-data:

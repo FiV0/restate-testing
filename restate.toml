@@ -1,0 +1,25 @@
+cluster-name = "restate-v2-cluster"
+base-dir = "/restate-data"
+auto-provision = false
+
+# Spread partitions across all 3 nodes with replication
+default-num-partitions = 6
+default-replication = 2
+
+# Use the new distributed-datafusion SQL query engine (V2) by default
+experimental-enable-query-engine-v2-default = true
+# Enable entry indexes and statistics tables leveraged by V2
+experimental-enable-indexes = true
+# Allow querying restate.cluster.* tables via X-Restate-Query-Level: operator
+experimental-enable-query-operator-tables = true
+
+[metadata-client]
+type = "replicated"
+addresses = [
+  "http://restate-1:5122",
+  "http://restate-2:5122",
+  "http://restate-3:5122",
+]
+
+[bifrost]
+default-provider = "replicated"
