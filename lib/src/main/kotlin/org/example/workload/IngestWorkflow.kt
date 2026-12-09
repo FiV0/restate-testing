@@ -3,6 +3,7 @@ package org.example.workload
 import dev.restate.sdk.annotation.Shared
 import dev.restate.sdk.annotation.Workflow
 import dev.restate.sdk.common.TerminalException
+import dev.restate.sdk.common.TimeoutException
 import dev.restate.sdk.kotlin.durablePromiseKey
 import dev.restate.sdk.kotlin.promise
 import dev.restate.sdk.kotlin.promiseHandle
@@ -13,6 +14,7 @@ import dev.restate.sdk.kotlin.virtualObject
 import dev.restate.sdk.kotlin.workflowKey
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -22,6 +24,8 @@ data class WorkflowRequest(
   val newValue: Int,
   val setKey: String = "workflow-set",
   val waitForApproval: Boolean = true,
+  /** Optional durable timeout while waiting for the approval promise (triggers 408 TimeoutException). */
+  val approvalTimeoutMs: Long? = null,
   /**
    * Failure injection mode:
    * - "none": normal workflow execution
@@ -66,6 +70,7 @@ class IngestWorkflow {
       if (attempts == 1) {
         throw IllegalStateException("Transient workflow failure (attempt 1) for workflow=$id")
       }
+      attemptCounters.remove(id)
     }
 
     if (request.failMode == "terminal") {
@@ -76,7 +81,16 @@ class IngestWorkflow {
     val decision = if (request.waitForApproval) {
       s.set(STATUS, "awaiting_approval")
       try {
-        promise(APPROVAL_PROMISE).future().await()
+        val approvalFuture = promise(APPROVAL_PROMISE).future()
+        if (request.approvalTimeoutMs != null) {
+          approvalFuture.await(request.approvalTimeoutMs.milliseconds)
+        } else {
+          approvalFuture.await()
+        }
+      } catch (e: TimeoutException) {
+        s.set(STATUS, "timed_out")
+        s.set(DECISION, "timed_out: ${e.message}")
+        throw e
       } catch (e: TerminalException) {
         s.set(STATUS, "rejected")
         s.set(DECISION, "rejected: ${e.message}")

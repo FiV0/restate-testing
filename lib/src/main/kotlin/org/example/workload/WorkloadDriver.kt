@@ -1,10 +1,14 @@
 package org.example.workload
 
+import java.io.IOException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlinx.serialization.encodeToString
@@ -17,6 +21,7 @@ private class RestateHttpCaller(
   private val adminUrl: String,
 ) {
   private val client = HttpClient.newBuilder()
+    .executor(Executors.newVirtualThreadPerTaskExecutor())
     .connectTimeout(Duration.ofSeconds(5))
     .build()
   private val nextIdx = AtomicInteger(0)
@@ -41,7 +46,7 @@ private class RestateHttpCaller(
     println("Registered deployment $endpointUri (HTTP ${resp.statusCode()})")
   }
 
-  fun post(path: String, body: String): HttpResponse<String> {
+  fun post(path: String, body: String): Int {
     val url = "${nextIngress()}$path"
     val req = HttpRequest.newBuilder()
       .uri(URI.create(url))
@@ -49,17 +54,29 @@ private class RestateHttpCaller(
       .timeout(Duration.ofSeconds(20))
       .POST(HttpRequest.BodyPublishers.ofString(body))
       .build()
-    return client.send(req, HttpResponse.BodyHandlers.ofString())
+    return try {
+      client.send(req, HttpResponse.BodyHandlers.ofString()).statusCode()
+    } catch (_: HttpTimeoutException) {
+      -408
+    } catch (_: IOException) {
+      -599
+    }
   }
 
-  fun get(path: String): HttpResponse<String> {
+  fun get(path: String): Int {
     val url = "${nextIngress()}$path"
     val req = HttpRequest.newBuilder()
       .uri(URI.create(url))
       .timeout(Duration.ofSeconds(20))
       .GET()
       .build()
-    return client.send(req, HttpResponse.BodyHandlers.ofString())
+    return try {
+      client.send(req, HttpResponse.BodyHandlers.ofString()).statusCode()
+    } catch (_: HttpTimeoutException) {
+      -408
+    } catch (_: IOException) {
+      -599
+    }
   }
 }
 
@@ -67,15 +84,28 @@ private data class WorkloadStats(
   var succeeded: Int = 0,
   var expectedFailures: Int = 0,
   var asyncSubmitted: Int = 0,
+  var clientTimeouts: Int = 0,
   var unexpectedErrors: Int = 0,
 ) {
+  val total: Int
+    get() = succeeded + expectedFailures + asyncSubmitted + clientTimeouts + unexpectedErrors
+
   fun record(statusCode: Int, isAsync: Boolean = false) {
     when {
+      statusCode == -408 -> clientTimeouts++
       isAsync && statusCode in 200..299 -> asyncSubmitted++
       statusCode in 200..299 -> succeeded++
-      statusCode in listOf(400, 412, 422) -> expectedFailures++
+      statusCode in listOf(400, 408, 409, 412, 422) -> expectedFailures++
       else -> unexpectedErrors++
     }
+  }
+
+  operator fun plusAssign(other: WorkloadStats) {
+    succeeded += other.succeeded
+    expectedFailures += other.expectedFailures
+    asyncSubmitted += other.asyncSubmitted
+    clientTimeouts += other.clientTimeouts
+    unexpectedErrors += other.unexpectedErrors
   }
 }
 
@@ -89,108 +119,202 @@ fun main() {
   val serviceEndpoint = System.getenv("SERVICE_ENDPOINT") ?: "http://host.docker.internal:9080"
   val rounds = System.getenv("WORKLOAD_ROUNDS")?.toIntOrNull() ?: 1
   val continuous = System.getenv("WORKLOAD_CONTINUOUS")?.toBoolean() ?: false
-  val intervalMs = System.getenv("WORKLOAD_INTERVAL_MS")?.toLongOrNull() ?: 5000L
+  val concurrency = (System.getenv("WORKLOAD_CONCURRENCY")?.toIntOrNull() ?: 100).coerceAtLeast(1)
+  val intervalMs = (System.getenv("WORKLOAD_INTERVAL_MS")?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
   val runId = System.getenv("RUN_ID") ?: (System.currentTimeMillis() / 1000L).toString()
 
   val caller = RestateHttpCaller(ingressUrls, adminUrl)
   caller.registerDeployment(serviceEndpoint)
+  println("Starting workload driver: concurrency=$concurrency, intervalMs=$intervalMs, continuous=$continuous")
 
-  val rng = Random(runId.hashCode())
-  var round = 1
-  while (continuous || round <= rounds) {
-    val stats = runRound(caller, rng, "$runId-r$round")
-    println(
-      "Round $round finished: succeeded=${stats.succeeded}, " +
-        "expectedFailures=${stats.expectedFailures}, " +
-        "asyncSubmitted=${stats.asyncSubmitted}, " +
-        "unexpectedErrors=${stats.unexpectedErrors}",
-    )
-    round++
-    if (continuous || round <= rounds) {
-      Thread.sleep(intervalMs)
+  Executors.newVirtualThreadPerTaskExecutor().use { executor ->
+    var round = 1
+    while (continuous || round <= rounds) {
+      val startNanos = System.nanoTime()
+      val currentRound = round
+      val futures = (0 until concurrency).map { workerId ->
+        executor.submit(
+          Callable {
+            val workerRng = Random(runId.hashCode() * 31 + currentRound * 17 + workerId)
+            runWorkerRound(caller, workerRng, workerId, "$runId-r$currentRound-w$workerId")
+          },
+        )
+      }
+
+      val roundStats = WorkloadStats()
+      for (f in futures) {
+        roundStats += f.get()
+      }
+      val elapsedSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0).coerceAtLeast(0.001)
+      val rate = roundStats.total / elapsedSec
+
+      println(
+        "Round $round finished in %.2fs (%.1f req/s across %d workers): ".format(
+          elapsedSec,
+          rate,
+          concurrency,
+        ) +
+          "succeeded=${roundStats.succeeded}, " +
+          "expectedFailures=${roundStats.expectedFailures}, " +
+          "asyncSubmitted=${roundStats.asyncSubmitted}, " +
+          "clientTimeouts=${roundStats.clientTimeouts}, " +
+          "unexpectedErrors=${roundStats.unexpectedErrors}",
+      )
+      round++
+      if ((continuous || round <= rounds) && intervalMs > 0L) {
+        Thread.sleep(intervalMs)
+      }
     }
   }
 }
 
-private fun runRound(caller: RestateHttpCaller, rng: Random, prefix: String): WorkloadStats {
+private fun runWorkerRound(
+  caller: RestateHttpCaller,
+  rng: Random,
+  workerId: Int,
+  prefix: String,
+): WorkloadStats {
   val stats = WorkloadStats()
+  val emitBackgroundNoise = (workerId % 10 == 0)
 
-  // 1. Jepsen-inspired Register workload: set, get, and CAS (with intentional 412 conflicts)
+  // 1. Jepsen-inspired Register workload: set, get, and CAS (with intentional 412 conflicts).
+  // Partition most keys by worker for high parallelism and share a few hot keys for lock contention.
   for (i in 0 until 20) {
-    val key = "reg-$i"
+    val key = if (i < 2) "reg-shared-${workerId % 8}-$i" else "reg-w$workerId-$i"
     val initial = rng.nextInt(0, 5)
-    stats.record(caller.post("/Register/$key/set", initial.toString()).statusCode())
-    stats.record(caller.get("/Register/$key/get").statusCode())
+    stats.record(caller.post("/Register/$key/set", initial.toString()))
+    stats.record(caller.get("/Register/$key/get"))
 
     // One CAS likely to match and one likely to mismatch (412 Precondition failed)
     val matchCas = CasRequest(expected = initial, newValue = (initial + 1) % 5)
-    stats.record(caller.post("/Register/$key/cas", json.encodeToString(matchCas)).statusCode())
+    stats.record(caller.post("/Register/$key/cas", json.encodeToString(matchCas)))
 
     val conflictCas = CasRequest(expected = (initial + 3) % 5, newValue = rng.nextInt(0, 5))
-    stats.record(caller.post("/Register/$key/cas", json.encodeToString(conflictCas)).statusCode())
+    stats.record(caller.post("/Register/$key/cas", json.encodeToString(conflictCas)))
   }
 
   // 2. Jepsen-inspired Set workload: grow-only sets distributed across multiple keys
   for (i in 0 until 30) {
-    val setKey = "jepsen-set-${i % 6}"
-    stats.record(caller.post("/Set/$setKey/add", i.toString()).statusCode())
+    val setKey = "jepsen-set-w$workerId-${i % 6}"
+    stats.record(caller.post("/Set/$setKey/add", i.toString()))
   }
   for (s in 0 until 6) {
-    stats.record(caller.get("/Set/jepsen-set-$s/get").statusCode())
+    stats.record(caller.get("/Set/jepsen-set-w$workerId-$s/get"))
   }
 
   // 3. Existing Greeter virtual object
   for (person in listOf("Alice", "Bob", "Charlie", "Dana", "Eve", "Frank")) {
-    stats.record(caller.post("/Greeter/$person/greet", """"Restate-$prefix"""").statusCode())
+    stats.record(caller.post("/Greeter/$person-w$workerId/greet", """"Restate-$prefix""""))
   }
 
-  // 4. Basic Service (Ingestion): normal, terminal failures, transient retries, and async fan-out
+  // 4. Basic Service (Ingestion): normal, terminal failures, transient retries, and async fan-out.
+  // Use async /send for transient & delayed items so worker threads keep high throughput.
   for (i in 0 until 12) {
+    val failMode = when {
+      i % 4 == 1 -> "terminal" // fails with 400 TerminalException
+      i % 4 == 2 -> "transient" // fails twice, retries, then succeeds
+      else -> "none"
+    }
+    val delayMs = if (i % 4 == 3) 250L else 0L
     val req = IngestRequest(
-      key = "ing-$i",
+      key = "ing-$prefix-$i",
       value = i * 10,
-      setKey = "ingest-set-${i % 3}",
-      failMode = when {
-        i % 4 == 1 -> "terminal" // fails with 400 TerminalException
-        i % 4 == 2 -> "transient" // fails twice, retries, then succeeds
-        else -> "none"
-      },
-      delayMs = if (i % 4 == 3) 250L else 0L,
+      setKey = "ingest-set-w$workerId-${i % 3}",
+      failMode = failMode,
+      delayMs = delayMs,
     )
-    stats.record(caller.post("/Ingestion/ingest", json.encodeToString(req)).statusCode())
+    if (failMode == "transient" || delayMs > 0L) {
+      stats.record(caller.post("/Ingestion/ingest/send", json.encodeToString(req)), isAsync = true)
+    } else {
+      stats.record(caller.post("/Ingestion/ingest", json.encodeToString(req)))
+    }
   }
 
-  // Async batch fan-out: includes normal items, delayed timers (suspended), terminal failure,
-  // and retry-forever items (backing-off / retrying in SQL)
-  val batch = listOf(
-    IngestRequest(key = "batch-ok-1", value = 101, setKey = "batch-set-0"),
-    IngestRequest(key = "batch-ok-2", value = 102, setKey = "batch-set-1"),
-    IngestRequest(key = "batch-term-1", value = 103, setKey = "batch-set-0", failMode = "terminal"),
-    IngestRequest(key = "batch-flaky-1", value = 104, setKey = "batch-set-2", failMode = "transient"),
-    IngestRequest(key = "batch-sleep-1", value = 105, setKey = "batch-set-1", delayMs = 300_000L),
-    IngestRequest(key = "batch-sleep-2", value = 106, setKey = "batch-set-2", delayMs = 300_000L),
-    IngestRequest(key = "batch-retry-1", value = 107, setKey = "batch-set-0", failMode = "retry-forever"),
-    IngestRequest(key = "batch-retry-2", value = 108, setKey = "batch-set-1", failMode = "retry-forever"),
+  // Async batch fan-out: high-volume normal/terminal/flaky items on every worker;
+  // long-sleeping timers and infinite-retry items throttled to 1/10th of workers to avoid retry storms.
+  val batch = buildList {
+    add(IngestRequest(key = "batch-ok-$prefix-1", value = 101, setKey = "batch-set-w$workerId-0"))
+    add(IngestRequest(key = "batch-ok-$prefix-2", value = 102, setKey = "batch-set-w$workerId-1"))
+    add(IngestRequest(key = "batch-term-$prefix-1", value = 103, setKey = "batch-set-w$workerId-0", failMode = "terminal"))
+    add(IngestRequest(key = "batch-flaky-$prefix-1", value = 104, setKey = "batch-set-w$workerId-2", failMode = "transient"))
+    if (emitBackgroundNoise) {
+      add(IngestRequest(key = "batch-sleep-$prefix-1", value = 105, setKey = "batch-set-w$workerId-1", delayMs = 300_000L))
+      add(IngestRequest(key = "batch-sleep-$prefix-2", value = 106, setKey = "batch-set-w$workerId-2", delayMs = 300_000L))
+      add(IngestRequest(key = "batch-retry-$prefix-1", value = 107, setKey = "batch-set-w$workerId-0", failMode = "retry-forever"))
+      add(IngestRequest(key = "batch-retry-$prefix-2", value = 108, setKey = "batch-set-w$workerId-1", failMode = "retry-forever"))
+    }
+  }
+  stats.record(caller.post("/Ingestion/batchIngest", json.encodeToString(batch)))
+
+  // 4b. Timeout scenarios on Ingestion service:
+  // - Durable call timeout (409 TimeoutException after 500ms waiting on a 5s downstream sleep)
+  stats.record(
+    caller.post(
+      "/Ingestion/ingestWithTimeout/send",
+      json.encodeToString(
+        TimedIngestRequest(
+          key = "timed-call-$prefix",
+          value = 700,
+          setKey = "timeout-set-w$workerId",
+          downstreamDelayMs = 5_000L,
+          timeoutMs = 500L,
+        ),
+      ),
+    ),
+    isAsync = true,
   )
-  stats.record(caller.post("/Ingestion/batchIngest", json.encodeToString(batch)).statusCode())
+  if (emitBackgroundNoise) {
+    // - Restate inactivity/abort timeout (2s) that recovers on retry
+    stats.record(
+      caller.post(
+        "/Ingestion/slowIngest/send",
+        json.encodeToString(
+          SlowIngestRequest(
+            key = "slow-recover-$prefix",
+            value = 701,
+            setKey = "slow-set-w$workerId",
+            stallMs = 5_000L,
+            stallFirstAttempts = 1,
+          ),
+        ),
+      ),
+      isAsync = true,
+    )
+    // - Restate inactivity/abort timeout (2s) that exhausts maxAttempts=3 and pauses
+    stats.record(
+      caller.post(
+        "/Ingestion/slowIngest/send",
+        json.encodeToString(
+          SlowIngestRequest(
+            key = "slow-pause-$prefix",
+            value = 702,
+            setKey = "slow-set-w$workerId",
+            stallMs = 5_000L,
+            stallFirstAttempts = 0,
+          ),
+        ),
+      ),
+      isAsync = true,
+    )
+  }
 
   // 5. Workflows (IngestWorkflow): approved, rejected, pending (unresolved promise),
-  // transient-retry, terminal validation failure, and downstream CAS failure
+  // promise timeout (409), transient-retry, terminal validation failure, and downstream CAS failure
   // 5a. Approved workflows (resolved promises)
   for (i in 0 until 4) {
     val wfId = "wf-$prefix-approved-$i"
     val req = WorkflowRequest(
-      registerKey = "wf-reg-$i",
+      registerKey = "wf-reg-w$workerId-$i",
       newValue = 200 + i,
-      setKey = "wf-set-${i % 2}",
+      setKey = "wf-set-w$workerId-${i % 2}",
       waitForApproval = true,
     )
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)).statusCode(),
+      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)),
       isAsync = true,
     )
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/approve", """"approved-by-driver"""").statusCode(),
+      caller.post("/IngestWorkflow/$wfId/approve", """"approved-by-driver""""),
     )
   }
 
@@ -198,59 +322,88 @@ private fun runRound(caller: RestateHttpCaller, rng: Random, prefix: String): Wo
   for (i in 0 until 3) {
     val wfId = "wf-$prefix-rejected-$i"
     val req = WorkflowRequest(
-      registerKey = "wf-reg-rej-$i",
+      registerKey = "wf-reg-rej-w$workerId-$i",
       newValue = 300 + i,
-      setKey = "wf-set-rej",
+      setKey = "wf-set-rej-w$workerId",
       waitForApproval = true,
     )
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)).statusCode(),
+      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)),
       isAsync = true,
     )
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/reject", """"policy-violation-$i"""").statusCode(),
+      caller.post("/IngestWorkflow/$wfId/reject", """"policy-violation-$i""""),
     )
   }
 
   // 5c. Pending workflows (left suspended awaiting promise -> visible in sys_promise & suspended)
-  for (i in 0 until 4) {
-    val wfId = "wf-$prefix-pending-$i"
+  if (emitBackgroundNoise) {
+    for (i in 0 until 4) {
+      val wfId = "wf-$prefix-pending-$i"
+      val req = WorkflowRequest(
+        registerKey = "wf-reg-pending-w$workerId-$i",
+        newValue = 400 + i,
+        setKey = "wf-set-pending-w$workerId",
+        waitForApproval = true,
+      )
+      stats.record(
+        caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)),
+        isAsync = true,
+      )
+    }
+  }
+
+  // 5d. Promise-timeout workflows (durable 1.5s timeout -> 409 TimeoutException)
+  for (i in 0 until 2) {
+    val wfId = "wf-$prefix-timeout-$i"
     val req = WorkflowRequest(
-      registerKey = "wf-reg-pending-$i",
-      newValue = 400 + i,
-      setKey = "wf-set-pending",
+      registerKey = "wf-reg-timeout-w$workerId-$i",
+      newValue = 450 + i,
+      setKey = "wf-set-timeout-w$workerId",
       waitForApproval = true,
+      approvalTimeoutMs = 1_500L,
     )
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)).statusCode(),
+      caller.post("/IngestWorkflow/$wfId/run/send", json.encodeToString(req)),
       isAsync = true,
     )
   }
 
-  // 5d. Auto-approved workflows: transient retry, terminal validation failure, CAS mismatch
-  val specialWorkflows = listOf(
-    "wf-$prefix-transient" to WorkflowRequest(
-      registerKey = "wf-reg-transient",
-      newValue = 501,
-      waitForApproval = false,
-      failMode = "transient",
+  // 5e. Auto-approved workflows: transient retry, terminal validation failure, CAS mismatch
+  stats.record(
+    caller.post(
+      "/IngestWorkflow/wf-$prefix-transient/run/send",
+      json.encodeToString(
+        WorkflowRequest(
+          registerKey = "wf-reg-transient-w$workerId",
+          newValue = 501,
+          setKey = "wf-set-w$workerId-0",
+          waitForApproval = false,
+          failMode = "transient",
+        ),
+      ),
     ),
+    isAsync = true,
+  )
+  val syncWorkflows = listOf(
     "wf-$prefix-terminal" to WorkflowRequest(
-      registerKey = "wf-reg-terminal",
+      registerKey = "wf-reg-terminal-w$workerId",
       newValue = 502,
+      setKey = "wf-set-w$workerId-0",
       waitForApproval = false,
       failMode = "terminal",
     ),
     "wf-$prefix-cas-fail" to WorkflowRequest(
-      registerKey = "reg-0",
+      registerKey = "reg-w$workerId-4",
       expected = 9999, // guaranteed CAS mismatch -> 412 from Register
       newValue = 503,
+      setKey = "wf-set-w$workerId-0",
       waitForApproval = false,
     ),
   )
-  for ((wfId, req) in specialWorkflows) {
+  for ((wfId, req) in syncWorkflows) {
     stats.record(
-      caller.post("/IngestWorkflow/$wfId/run", json.encodeToString(req)).statusCode(),
+      caller.post("/IngestWorkflow/$wfId/run", json.encodeToString(req)),
     )
   }
 

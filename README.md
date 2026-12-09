@@ -36,11 +36,13 @@ docker compose up -d --wait
 
 Port mapping per node:
 
-| Node | Ingress | Admin / SQL | Node / UI | Fabric |
+| Node | Ingress | Admin / SQL / UI | Node / Metrics | Fabric |
 | --- | --- | --- | --- | --- |
 | `restate-1` | `8080` | `9070` | `9071` | `5122` |
 | `restate-2` | `8081` | `9072` | `9073` | `5123` |
 | `restate-3` | `8082` | `9074` | `9075` | `5124` |
+
+The Restate Web UI is served on any node's Admin port (e.g. `http://localhost:9070`, which redirects to `/ui/` and introspects all 3 nodes).
 
 Check cluster status and run distributed V2 SQL queries:
 
@@ -66,15 +68,16 @@ Start all Restate services, virtual objects, and workflows on port 9080 (`Greete
 
 (To run only the minimal `Greeter` example, `./gradlew :lib:runGreeter` is still available.)
 
-Register the deployment and ingest a Jepsen-inspired mix of succeeding, failing (terminal 400/412/422 & rejected promises), retried, backing-off, and suspended invocations across all 3 nodes:
+Register the deployment and ingest a Jepsen-inspired mix of succeeding, failing (terminal 400/412/422 & rejected promises), timed-out (409 durable promise/call timeouts, 2s server-side inactivity/abort timeouts recovering on retry or pausing after 3 attempts), retried, backing-off, and suspended invocations across all 3 nodes:
 
 ```bash
 ./gradlew :lib:runWorkload
 ```
 
 Configurable environment variables for `runWorkload`:
+- `WORKLOAD_CONCURRENCY=100` — number of concurrent virtual-thread workers (default: `100`)
 - `WORKLOAD_ROUNDS=5` — run multiple rounds (default: `1`)
-- `WORKLOAD_CONTINUOUS=true` — keep ingesting continuously every `WORKLOAD_INTERVAL_MS` (default: `5000`)
+- `WORKLOAD_CONTINUOUS=true` — keep ingesting continuously with `WORKLOAD_INTERVAL_MS` pause between rounds (default: `0`)
 - `INGRESS_URLS` — comma-separated ingress endpoints (default: `http://localhost:8080,http://localhost:8081,http://localhost:8082`)
 
 Example V2 SQL queries against the ingested data:
