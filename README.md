@@ -76,6 +76,7 @@ Register the deployment and ingest a Jepsen-inspired mix of succeeding, failing 
 
 Configurable environment variables for `runWorkload`:
 - `WORKLOAD_CONCURRENCY=100` — number of concurrent virtual-thread workers (default: `100`)
+- `WORKLOAD_FACTOR=1.0` — multiplier scaling per-worker operation counts in each round, e.g. `0.5` or `2.0` (default: `1.0`)
 - `WORKLOAD_ROUNDS=5` — run multiple rounds (default: `1`)
 - `WORKLOAD_CONTINUOUS=true` — keep ingesting continuously with `WORKLOAD_INTERVAL_MS` pause between rounds (default: `0`)
 - `INGRESS_URLS` — comma-separated ingress endpoints (default: `http://localhost:8080,http://localhost:8081,http://localhost:8082`)
